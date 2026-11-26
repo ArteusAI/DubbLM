@@ -145,3 +145,61 @@ def test_register_rejects_old_borsch_without_remote_metadata() -> None:
             )
 
     assert context.value.code == "borsch_metadata_not_supported"
+
+
+def test_publish_progress_maps_phases_to_single_percent() -> None:
+    events: list[dict] = []
+    progress = borsch_publisher._PublishProgress(events.append)
+    progress.plan(["preparing", "uploading", "registering"])
+
+    progress.update("preparing", 1.0)
+    progress.update("uploading", 0.5, uploadedBytes=5, totalBytes=10)
+    progress.update("registering", 1.0)
+    progress.finish()
+
+    assert events[0]["phase"] == "preparing"
+    assert 0.0 < events[0]["percent"] < 10.0
+    assert events[1]["phase"] == "uploading"
+    assert 30.0 < events[1]["percent"] < 90.0
+    assert events[1]["uploadedBytes"] == 5
+    assert events[2]["percent"] > events[1]["percent"]
+    assert events[-1] == {"phase": "done", "percent": 100.0}
+
+
+def test_background_publish_job_records_progress(monkeypatch) -> None:
+    from src.api.routes import publish as publish_routes
+
+    def fake_publish(project_id, admin_token, *, on_progress=None):
+        assert project_id == "proj_test"
+        assert admin_token == "token"
+        on_progress(
+            {
+                "phase": "uploading",
+                "percent": 42.0,
+                "uploadedBytes": 42,
+                "totalBytes": 100,
+            }
+        )
+        return {"enabled": True, "published": True, "vid": "vid12345"}
+
+    monkeypatch.setattr(publish_routes, "publish_project_to_borsch", fake_publish)
+    job_id = "job_test"
+    publish_routes.BORSCH_JOBS[job_id] = {
+        "jobId": job_id,
+        "projectId": "proj_test",
+        "status": "queued",
+        "phase": "preparing",
+        "progress": 0.0,
+        "created_at": 0.0,
+        "updated_at": 0.0,
+    }
+    try:
+        publish_routes._run_borsch_publish(job_id, "proj_test", "token")
+        job = publish_routes.BORSCH_JOBS[job_id]
+        assert job["status"] == "done"
+        assert job["phase"] == "done"
+        assert job["progress"] == 100.0
+        assert job["result"]["vid"] == "vid12345"
+        assert job["totalBytes"] == 100
+    finally:
+        publish_routes.BORSCH_JOBS.pop(job_id, None)

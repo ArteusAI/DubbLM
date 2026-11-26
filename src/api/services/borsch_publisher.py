@@ -15,9 +15,10 @@ import json
 import logging
 import re
 import secrets
+import threading
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Callable, Dict, List, Optional
 
 import requests
 from sqlalchemy.orm.attributes import flag_modified
@@ -50,6 +51,50 @@ class BorschPublishError(Exception):
 class BorschAuthError(BorschPublishError):
     def __init__(self, message: str = "Invalid ИИ Борщ admin token"):
         super().__init__(message, status_code=401, code="borsch_invalid_token")
+
+
+_PHASE_WEIGHTS = {
+    "preparing": 3.0,
+    "restoring": 35.0,
+    "uploading": 55.0,
+    "registering": 7.0,
+}
+
+
+class _PublishProgress:
+    """Translate per-phase work into a single 0-100 progress value."""
+
+    def __init__(self, callback: Optional[Callable[[Dict[str, Any]], None]] = None):
+        self._callback = callback
+        self._ranges: Dict[str, tuple[float, float]] = {}
+
+    def plan(self, phases: List[str]) -> None:
+        total = sum(_PHASE_WEIGHTS.get(phase, 1.0) for phase in phases) or 1.0
+        cursor = 0.0
+        self._ranges = {}
+        for phase in phases:
+            span = _PHASE_WEIGHTS.get(phase, 1.0) / total * 100.0
+            self._ranges[phase] = (cursor, cursor + span)
+            cursor += span
+
+    def update(self, phase: str, fraction: float = 0.0, **extra: Any) -> None:
+        if not self._callback:
+            return
+        start, end = self._ranges.get(phase, (0.0, 100.0))
+        value = max(0.0, min(1.0, float(fraction)))
+        payload: Dict[str, Any] = {
+            "phase": phase,
+            "percent": round(start + (end - start) * value, 1),
+        }
+        payload.update({key: val for key, val in extra.items() if val is not None})
+        self._callback(payload)
+
+    def finish(self, **extra: Any) -> None:
+        if not self._callback:
+            return
+        payload: Dict[str, Any] = {"phase": "done", "percent": 100.0}
+        payload.update({key: val for key, val in extra.items() if val is not None})
+        self._callback(payload)
 
 
 def _api_url(path: str) -> str:
@@ -258,37 +303,121 @@ def _result_local_path(project_id: str, project: Project) -> Optional[Path]:
     return None
 
 
-def _upload_result_to_borsch(local: Path, dest_key: str) -> None:
-    """Upload a large result video with retries and a longer read timeout.
+def _borsch_s3_client():
+    """Build a client for the target ИИ Борщ bucket.
 
-    The default boto3 60-second read timeout is too short for multi-gigabyte
-    multipart uploads to Hetzner Object Storage.
+    Falls back to DubbLM's own S3 settings when dedicated ``BORSCH_S3_*``
+    variables are not set (legacy same-account deployments).
     """
     import boto3
-    from boto3.s3.transfer import TransferConfig
     from botocore.config import Config
 
     settings = get_settings()
-    client = boto3.client(
+    endpoint = settings.borsch_s3_endpoint_url or settings.s3_endpoint_url
+    access = settings.borsch_s3_access_key or settings.s3_access_key
+    secret = settings.borsch_s3_secret_key or settings.s3_secret_key
+    region = settings.borsch_s3_region or settings.s3_region or "us-east-1"
+    style = settings.borsch_s3_addressing_style
+    if style not in ("path", "virtual"):
+        style = "virtual" if settings.borsch_s3_endpoint_url else "path"
+    if not endpoint or not access or not secret:
+        raise BorschPublishError("ИИ Борщ S3 is not configured (BORSCH_S3_* or S3_*)")
+
+    return boto3.client(
         "s3",
-        endpoint_url=settings.s3_endpoint_url,
-        region_name=settings.s3_region or "fsn1",
-        aws_access_key_id=settings.s3_access_key,
-        aws_secret_access_key=settings.s3_secret_key,
+        endpoint_url=endpoint,
+        region_name=region,
+        aws_access_key_id=access,
+        aws_secret_access_key=secret,
         config=Config(
             signature_version="s3v4",
-            s3={"addressing_style": "path"},
+            s3={"addressing_style": style},
             connect_timeout=30,
             read_timeout=300,
             retries={"max_attempts": 10, "mode": "standard"},
             max_pool_connections=16,
         ),
     )
+
+
+def _restore_result_video(
+    project_id: str,
+    project: Project,
+    progress: _PublishProgress,
+) -> Optional[Path]:
+    """Download the archived result video so it can be re-uploaded to ИИ Борщ."""
+    store = get_object_storage()
+    if not store.is_enabled():
+        raise BorschPublishError(
+            "Dubbed video not found locally and DubbLM S3 is not configured",
+            status_code=404,
+            code="video_not_found",
+        )
+
+    storage = (project.config or {}).get("storage") or {}
+    key = storage.get("resultVideoKey") if isinstance(storage, dict) else None
+    if not key:
+        key = (store.discover_storage_meta(project_id) or {}).get("resultVideoKey")
+    if not key:
+        raise BorschPublishError("Dubbed video not found", status_code=404, code="video_not_found")
+
+    total = 0
+    try:
+        total = store.get_object_size(key)
+    except Exception as exc:
+        logger.warning("Could not stat archived video %s: %s", key, exc)
+
+    downloaded = {"bytes": 0}
+    lock = threading.Lock()
+
+    def callback(chunk: int) -> None:
+        with lock:
+            downloaded["bytes"] += int(chunk)
+            current = downloaded["bytes"]
+        progress.update(
+            "restoring",
+            current / total if total else 0.0,
+            downloadedBytes=current,
+            totalBytes=total or None,
+        )
+
+    target = ProjectManager(project_id).results_dir / Path(key).name
+    store.download_file(key, target, callback=callback)
+    return target if target.exists() else None
+
+
+def _upload_result_to_borsch(
+    local: Path,
+    dest_key: str,
+    progress: _PublishProgress,
+) -> None:
+    """Upload a large result video with retries and a longer read timeout."""
+    from boto3.s3.transfer import TransferConfig
+
+    settings = get_settings()
+    client = _borsch_s3_client()
+    total = local.stat().st_size
+    uploaded = {"bytes": 0}
+    lock = threading.Lock()
+
+    def callback(chunk: int) -> None:
+        with lock:
+            uploaded["bytes"] += int(chunk)
+            current = uploaded["bytes"]
+        progress.update(
+            "uploading",
+            current / total if total else 0.0,
+            uploadedBytes=current,
+            totalBytes=total,
+            method="s3",
+        )
+
     client.upload_file(
         str(local),
         settings.borsch_s3_bucket,
         dest_key,
         ExtraArgs={"ContentType": "video/mp4"},
+        Callback=callback,
         Config=TransferConfig(
             multipart_threshold=64 * 1024 * 1024,
             multipart_chunksize=32 * 1024 * 1024,
@@ -304,65 +433,37 @@ def _copy_result_to_borsch(
     vid: str,
     *,
     admin_token: str,
+    progress: _PublishProgress,
 ) -> str:
-    """Copy the result video into the ИИ Борщ bucket. Returns the destination key."""
+    """Upload the result video into the ИИ Борщ bucket. Returns the destination key."""
     settings = get_settings()
-    store = get_object_storage()
-    if not store.is_enabled():
-        raise BorschPublishError("S3 storage is not configured in DubbLM")
-
     dest_key = f"{settings.borsch_s3_prefix}/{vid}/source.mp4"
     local = _result_local_path(project_id, project)
-    storage = (project.config or {}).get("storage") or {}
-    source_key = storage.get("resultVideoKey") if isinstance(storage, dict) else None
 
     try:
-        if local and local.exists():
-            _upload_result_to_borsch(local, dest_key)
-        elif source_key:
-            # Hetzner Object Storage does not currently support cross-bucket
-            # CopyObject reliably. Fall back to a server-side download + upload
-            # through DubbLM, which still avoids the public 2 GB upload limit.
-            try:
-                store.client.copy_object(
-                    Bucket=settings.borsch_s3_bucket,
-                    Key=dest_key,
-                    CopySource={"Bucket": store.bucket, "Key": source_key},
-                    ContentType="video/mp4",
-                )
-            except Exception as copy_exc:
-                logger.warning(
-                    "Cross-bucket S3 copy failed for %s (%s); restoring and re-uploading",
-                    project_id,
-                    copy_exc,
-                )
-                restored = store.ensure_local_result_video(project_id, project)
-                if not restored or not restored.exists():
-                    raise BorschPublishError(
-                        "Dubbed video not found",
-                        status_code=404,
-                        code="video_not_found",
-                    ) from copy_exc
-                _upload_result_to_borsch(restored, dest_key)
-        else:
-            restored = store.ensure_local_result_video(project_id, project)
-            if not restored or not restored.exists():
-                raise BorschPublishError("Dubbed video not found", status_code=404, code="video_not_found")
-            _upload_result_to_borsch(restored, dest_key)
-        store.client.head_object(Bucket=settings.borsch_s3_bucket, Key=dest_key)
+        if not local or not local.exists():
+            local = _restore_result_video(project_id, project, progress)
+        if not local or not local.exists():
+            raise BorschPublishError(
+                "Dubbed video not found",
+                status_code=404,
+                code="video_not_found",
+            )
+
+        _upload_result_to_borsch(local, dest_key, progress)
+        _borsch_s3_client().head_object(Bucket=settings.borsch_s3_bucket, Key=dest_key)
         return dest_key
     except BorschPublishError:
         raise
     except Exception as exc:
-        logger.exception("S3 copy to ИИ Борщ failed for %s", project_id)
-        raise BorschPublishError(f"Could not copy video to ИИ Борщ S3: {exc}") from exc
+        logger.exception("S3 upload to ИИ Борщ failed for %s", project_id)
+        raise BorschPublishError(f"Could not upload video to ИИ Борщ S3: {exc}") from exc
 
 
 def _delete_borsch_object(key: str) -> None:
     try:
         settings = get_settings()
-        store = get_object_storage()
-        store.client.delete_object(Bucket=settings.borsch_s3_bucket, Key=key)
+        _borsch_s3_client().delete_object(Bucket=settings.borsch_s3_bucket, Key=key)
     except Exception as exc:
         logger.warning("Could not clean up ИИ Борщ object %s: %s", key, exc)
 
@@ -418,11 +519,35 @@ def _register_in_borsch(
     return data
 
 
+class _ProgressReader:
+    """File wrapper that reports how many bytes ``requests`` has consumed."""
+
+    def __init__(self, handle, total: int, callback: Callable[[int, int], None]):
+        self._handle = handle
+        self._total = total
+        self._callback = callback
+        self._sent = 0
+        self._lock = threading.Lock()
+
+    def read(self, size: int = -1):
+        chunk = self._handle.read(size)
+        if chunk:
+            with self._lock:
+                self._sent += len(chunk)
+                sent = self._sent
+            self._callback(sent, self._total)
+        return chunk
+
+    def __getattr__(self, name):
+        return getattr(self._handle, name)
+
+
 def _fallback_upload(
     project_id: str,
     project: Project,
     transcript_payload: Dict[str, Any],
     admin_token: str,
+    progress: _PublishProgress,
 ) -> tuple[str, Dict[str, Any]]:
     settings = get_settings()
     local = _result_local_path(project_id, project)
@@ -454,10 +579,22 @@ def _fallback_upload(
     }
     try:
         with local.open("rb") as handle:
+            total = local.stat().st_size
+            reader = _ProgressReader(
+                handle,
+                total,
+                lambda sent, size: progress.update(
+                    "uploading",
+                    sent / size if size else 0.0,
+                    uploadedBytes=sent,
+                    totalBytes=size,
+                    method="api",
+                ),
+            )
             response = requests.post(
                 _api_url("/api/admin/videos"),
                 data=data,
-                files={"file": (local.name, handle, "video/mp4")},
+                files={"file": (local.name, reader, "video/mp4")},
                 headers={"X-Admin-Token": admin_token},
                 timeout=(15, settings.borsch_publish_timeout),
             )
@@ -530,13 +667,28 @@ def _state_from_result(
     return state
 
 
-def publish_project_to_borsch(project_id: str, admin_token: str) -> Dict[str, Any]:
+def publish_project_to_borsch(
+    project_id: str,
+    admin_token: str,
+    *,
+    on_progress: Optional[Callable[[Dict[str, Any]], None]] = None,
+) -> Dict[str, Any]:
     settings = get_settings()
     if not settings.borsch_publish_enabled:
         raise BorschPublishError("Publishing is disabled", status_code=404, code="publish_disabled")
 
+    progress = _PublishProgress(on_progress)
     validate_borsch_token(admin_token)
     project = _get_project(project_id)
+
+    local = _result_local_path(project_id, project)
+    phases = ["preparing"]
+    if not local or not local.exists():
+        phases.append("restoring")
+    phases.extend(["uploading", "registering"])
+    progress.plan(phases)
+    progress.update("preparing", 0.0)
+
     transcript_payload = _build_publish_transcript(project_id, project)
     if not transcript_payload["transcript"]:
         raise BorschPublishError(
@@ -544,13 +696,21 @@ def publish_project_to_borsch(project_id: str, admin_token: str) -> Dict[str, An
             status_code=400,
             code="empty_transcript",
         )
+    progress.update("preparing", 1.0)
 
     last_error: Optional[Exception] = None
     for _ in range(3):
         vid = secrets.token_urlsafe(8)
         source_key = ""
         try:
-            source_key = _copy_result_to_borsch(project_id, project, vid, admin_token=admin_token)
+            source_key = _copy_result_to_borsch(
+                project_id,
+                project,
+                vid,
+                admin_token=admin_token,
+                progress=progress,
+            )
+            progress.update("registering", 0.0)
             remote = _register_in_borsch(
                 vid,
                 source_key,
@@ -558,6 +718,7 @@ def publish_project_to_borsch(project_id: str, admin_token: str) -> Dict[str, An
                 transcript_payload,
                 admin_token,
             )
+            progress.update("registering", 1.0)
             state = _state_from_result(
                 vid,
                 str(remote.get("status") or "processing"),
@@ -565,6 +726,7 @@ def publish_project_to_borsch(project_id: str, admin_token: str) -> Dict[str, An
                 remote,
             )
             _store_publish_state(project_id, state)
+            progress.finish()
             return {"enabled": True, "published": True, **state}
         except BorschAuthError:
             if source_key:
@@ -585,12 +747,19 @@ def publish_project_to_borsch(project_id: str, admin_token: str) -> Dict[str, An
             last_error = exc
             break
 
-    # Direct S3 copy failed: try the normal multipart API for smaller files.
+    # Direct S3 upload failed: try the normal multipart API for smaller files.
     if getattr(last_error, "code", "") == "borsch_metadata_not_supported":
         raise last_error  # type: ignore[misc]
 
     try:
-        vid, remote = _fallback_upload(project_id, project, transcript_payload, admin_token)
+        vid, remote = _fallback_upload(
+            project_id,
+            project,
+            transcript_payload,
+            admin_token,
+            progress,
+        )
+        progress.update("registering", 1.0)
         state = _state_from_result(
             vid,
             str(remote.get("status") or "processing"),
@@ -598,6 +767,7 @@ def publish_project_to_borsch(project_id: str, admin_token: str) -> Dict[str, An
             remote,
         )
         _store_publish_state(project_id, state)
+        progress.finish()
         return {"enabled": True, "published": True, **state}
     except Exception as fallback_exc:
         if isinstance(fallback_exc, BorschAuthError):

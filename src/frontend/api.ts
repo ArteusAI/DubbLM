@@ -533,14 +533,23 @@ class ApiClient {
     projectId: string,
     adminToken: string,
     force = false,
-  ): Promise<BorschPublishState> {
+  ): Promise<BorschPublishJob> {
     const qs = force ? '?force=true' : '';
-    return this.request<BorschPublishState>(
+    return this.request<BorschPublishJob>(
       `/projects/${projectId}/publish/borsch${qs}`,
       {
         method: 'POST',
         headers: { 'X-Borsch-Admin-Token': adminToken },
       },
+    );
+  }
+
+  async getBorschPublishJob(
+    projectId: string,
+    jobId: string,
+  ): Promise<BorschPublishJob> {
+    return this.request<BorschPublishJob>(
+      `/projects/${projectId}/publish/borsch/jobs/${jobId}`,
     );
   }
 
@@ -969,6 +978,23 @@ export interface BorschPublishState {
   transcriptSegments?: number;
   sourceUrl?: string | null;
   error?: string;
+}
+
+export type BorschPublishJobStatus = 'queued' | 'running' | 'done' | 'failed';
+
+export interface BorschPublishJob {
+  jobId: string | null;
+  projectId?: string;
+  status: BorschPublishJobStatus;
+  phase?: 'preparing' | 'restoring' | 'uploading' | 'registering' | 'done' | string;
+  progress: number;
+  uploadedBytes?: number;
+  totalBytes?: number;
+  result?: BorschPublishState;
+  error?: string | null;
+  code?: string | null;
+  errorStatus?: number;
+  updatedAt?: number;
 }
 
 export interface ProjectReportResponse {

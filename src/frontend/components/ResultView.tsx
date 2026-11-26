@@ -2,7 +2,7 @@ import React, { useState, useEffect, useRef, useCallback } from 'react';
 import { Download, FileText, ArrowLeft, CheckCircle, Clock, DollarSign, ChevronDown, X, Maximize2, Minimize2, Scissors, Loader2, ExternalLink, AlertCircle, XCircle, Share2, Link2, Check, UploadCloud, KeyRound } from 'lucide-react';
 import ReactMarkdown from 'react-markdown';
 import remarkGfm from 'remark-gfm';
-import api, { ProjectStatsResponse, ClipQuality, ClipJobStatusResponse, BorschPublishState } from '../api';
+import api, { ProjectStatsResponse, ClipQuality, ClipJobStatusResponse, BorschPublishState, BorschPublishJob } from '../api';
 
 interface ResultViewProps {
   projectId: string;
@@ -21,6 +21,60 @@ const CLIP_JOB_STORAGE_TTL = 3600_000; // 1h
 const CLIP_POLL_INTERVAL = 1500;
 const BORSCH_TOKEN_STORAGE_KEY = 'dubblm_borsch_admin_token';
 const BORSCH_POLL_INTERVAL = 5000;
+const BORSCH_JOB_POLL_INTERVAL = 1000;
+const BORSCH_JOB_STORAGE_TTL = 6 * 3600_000; // 6h
+
+const BORSCH_PHASE_LABELS: Record<string, string> = {
+  preparing: 'Готовлю данные для публикации…',
+  restoring: 'Скачиваю видео из архива DubbLM…',
+  uploading: 'Загружаю видео на сервер ИИ Борща…',
+  registering: 'Регистрирую видео в ИИ Борще…',
+  done: 'Готово',
+};
+
+const formatBytes = (bytes?: number): string => {
+  if (!bytes || bytes <= 0) return '0 Б';
+  const units = ['Б', 'КБ', 'МБ', 'ГБ', 'ТБ'];
+  const index = Math.min(units.length - 1, Math.floor(Math.log(bytes) / Math.log(1024)));
+  const value = bytes / 1024 ** index;
+  return `${value >= 10 || index === 0 ? Math.round(value) : value.toFixed(1)} ${units[index]}`;
+};
+
+const borschJobStorageKey = (projectId: string) => `dubblm_borsch_job_${projectId}`;
+
+const readPersistedBorschJob = (projectId: string): string | null => {
+  try {
+    const raw = localStorage.getItem(borschJobStorageKey(projectId));
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as { jobId?: string; startedAt?: number };
+    if (!parsed.jobId || Date.now() - (parsed.startedAt ?? 0) > BORSCH_JOB_STORAGE_TTL) {
+      localStorage.removeItem(borschJobStorageKey(projectId));
+      return null;
+    }
+    return parsed.jobId;
+  } catch {
+    return null;
+  }
+};
+
+const persistBorschJob = (projectId: string, jobId: string) => {
+  try {
+    localStorage.setItem(
+      borschJobStorageKey(projectId),
+      JSON.stringify({ jobId, startedAt: Date.now() }),
+    );
+  } catch {
+    // ignore
+  }
+};
+
+const clearPersistedBorschJob = (projectId: string) => {
+  try {
+    localStorage.removeItem(borschJobStorageKey(projectId));
+  } catch {
+    // ignore
+  }
+};
 
 const readBorschToken = (): string => {
   try {
@@ -441,11 +495,13 @@ export const ResultView: React.FC<ResultViewProps> = ({ projectId, onReset }) =>
   const [shareCopied, setShareCopied] = useState(false);
   const [shareError, setShareError] = useState<string | null>(null);
   const [borschState, setBorschState] = useState<BorschPublishState | null>(null);
+  const [borschJob, setBorschJob] = useState<BorschPublishJob | null>(null);
   const [borschLoading, setBorschLoading] = useState(false);
   const [borschError, setBorschError] = useState<string | null>(null);
   const [borschTokenOpen, setBorschTokenOpen] = useState(false);
   const [borschTokenInput, setBorschTokenInput] = useState('');
   const [borschTokenError, setBorschTokenError] = useState<string | null>(null);
+  const borschJobPollRef = useRef<number | null>(null);
   const clipPollRef = useRef<number | null>(null);
   const isClipRendering = clipJobId !== null && clipStatus?.status !== 'failed';
   const videoRef = useRef<HTMLVideoElement>(null);
@@ -507,16 +563,90 @@ export const ResultView: React.FC<ResultViewProps> = ({ projectId, onReset }) =>
     };
   }, [projectId, borschState?.enabled, borschState?.published, borschState?.status]);
 
+  const stopBorschJobPolling = useCallback(() => {
+    if (borschJobPollRef.current !== null) {
+      window.clearInterval(borschJobPollRef.current);
+      borschJobPollRef.current = null;
+    }
+  }, []);
+
+  const applyBorschJob = useCallback((job: BorschPublishJob) => {
+    if (job.status === 'done') {
+      stopBorschJobPolling();
+      setBorschJob(null);
+      clearPersistedBorschJob(projectId);
+      if (job.result) setBorschState(job.result);
+      return;
+    }
+    if (job.status === 'failed') {
+      stopBorschJobPolling();
+      setBorschJob(null);
+      clearPersistedBorschJob(projectId);
+      if (job.errorStatus === 401) {
+        clearBorschToken();
+        setBorschTokenError('Неверный admin token ИИ Борща');
+        setBorschTokenOpen(true);
+      } else {
+        setBorschError(job.error || 'Не удалось опубликовать видео');
+      }
+      return;
+    }
+    setBorschJob(job);
+    if (job.jobId) persistBorschJob(projectId, job.jobId);
+  }, [projectId, stopBorschJobPolling]);
+
+  const pollBorschJob = useCallback((jobId: string) => {
+    stopBorschJobPolling();
+    const tick = async () => {
+      try {
+        const job = await api.getBorschPublishJob(projectId, jobId);
+        applyBorschJob(job);
+      } catch (err) {
+        const status = (err as { status?: number }).status;
+        if (status === 404) {
+          // The API restarted and lost the in-memory job.
+          stopBorschJobPolling();
+          setBorschJob(null);
+          clearPersistedBorschJob(projectId);
+        }
+      }
+    };
+    void tick();
+    borschJobPollRef.current = window.setInterval(() => {
+      void tick();
+    }, BORSCH_JOB_POLL_INTERVAL);
+  }, [projectId, applyBorschJob, stopBorschJobPolling]);
+
+  useEffect(() => () => stopBorschJobPolling(), [stopBorschJobPolling]);
+
+  useEffect(() => {
+    const jobId = readPersistedBorschJob(projectId);
+    if (!jobId) return;
+    setBorschJob({ jobId, status: 'running', progress: 0, phase: 'preparing' });
+    pollBorschJob(jobId);
+    return () => stopBorschJobPolling();
+  }, [projectId, pollBorschJob, stopBorschJobPolling]);
+
   const runBorschPublish = async (token: string) => {
     setBorschLoading(true);
     setBorschError(null);
     setBorschTokenError(null);
+    setBorschJob(null);
+    clearPersistedBorschJob(projectId);
     try {
-      const state = await api.publishToBorsch(projectId, token);
+      const job = await api.publishToBorsch(projectId, token);
       writeBorschToken(token);
-      setBorschState(state);
       setBorschTokenOpen(false);
       setBorschTokenInput('');
+      if (job.status === 'done' || job.status === 'failed') {
+        applyBorschJob(job);
+      } else {
+        setBorschJob(job);
+        if (job.jobId) {
+          persistBorschJob(projectId, job.jobId);
+          pollBorschJob(job.jobId);
+        }
+      }
     } catch (err) {
       const status = (err as { status?: number }).status;
       const message = err instanceof Error ? err.message : 'Не удалось опубликовать видео';
@@ -1115,7 +1245,33 @@ export const ResultView: React.FC<ResultViewProps> = ({ projectId, onReset }) =>
 
       {borschState?.enabled && (
         <div className="w-full max-w-3xl space-y-2">
-          {borschState.published ? (
+          {borschJob && (borschJob.status === 'queued' || borschJob.status === 'running') ? (
+            <div className="rounded-xl border border-zinc-800 bg-zinc-900/80 px-4 py-3">
+              <div className="flex items-center gap-2 text-sm font-semibold text-white">
+                <Loader2 className="h-4 w-4 animate-spin text-brand-400" />
+                <span className="truncate">
+                  {BORSCH_PHASE_LABELS[borschJob.phase || 'preparing'] || 'Публикую в ИИ Борщ…'}
+                </span>
+                <span className="ml-auto shrink-0 text-xs font-medium text-zinc-400">
+                  {Math.round(borschJob.progress || 0)}%
+                </span>
+              </div>
+              <div className="mt-2 h-2 w-full overflow-hidden rounded-full bg-zinc-800">
+                <div
+                  className="h-full rounded-full bg-brand-500 transition-all duration-300"
+                  style={{ width: `${Math.min(100, Math.max(0, borschJob.progress || 0))}%` }}
+                />
+              </div>
+              <div className="mt-1.5 flex items-center justify-between gap-2 text-[10px] text-zinc-500">
+                <span>
+                  {borschJob.totalBytes
+                    ? `${formatBytes(borschJob.uploadedBytes)} / ${formatBytes(borschJob.totalBytes)}`
+                    : 'Подготовка…'}
+                </span>
+                <span>Можно обновить страницу — загрузка продолжится</span>
+              </div>
+            </div>
+          ) : borschState.published ? (
             <div className="rounded-xl border border-zinc-800 bg-zinc-900/80 px-4 py-3">
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <div className="flex items-center gap-2 text-sm font-semibold text-white">

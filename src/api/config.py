@@ -70,13 +70,31 @@ class Settings:
         default_factory=lambda: os.getenv("BORSCH_PUBLISH_ENABLED", "false").lower() in ("1", "true", "yes")
     )
     borsch_api_url: str = field(
-        default_factory=lambda: (os.getenv("BORSCH_API_URL") or "http://37.27.141.35").rstrip("/")
+        default_factory=lambda: (os.getenv("BORSCH_API_URL") or "https://ai-borsch.ru").rstrip("/")
     )
     borsch_public_url: str = field(
-        default_factory=lambda: (os.getenv("BORSCH_PUBLIC_URL") or "http://37.27.141.35").rstrip("/")
+        default_factory=lambda: (os.getenv("BORSCH_PUBLIC_URL") or "https://ai-borsch.ru").rstrip("/")
+    )
+    # Target S3 for published media. Independent from the DubbLM project
+    # archive above: ИИ Борщ can live in a different provider/account
+    # (for example Yandex Object Storage).
+    borsch_s3_endpoint_url: str = field(
+        default_factory=lambda: (os.getenv("BORSCH_S3_ENDPOINT_URL") or "").rstrip("/")
+    )
+    borsch_s3_access_key: str = field(
+        default_factory=lambda: os.getenv("BORSCH_S3_ACCESS_KEY") or ""
+    )
+    borsch_s3_secret_key: str = field(
+        default_factory=lambda: os.getenv("BORSCH_S3_SECRET_KEY") or ""
+    )
+    borsch_s3_region: str = field(
+        default_factory=lambda: os.getenv("BORSCH_S3_REGION") or ""
+    )
+    borsch_s3_addressing_style: str = field(
+        default_factory=lambda: (os.getenv("BORSCH_S3_ADDRESSING_STYLE") or "").strip().lower()
     )
     borsch_s3_bucket: str = field(
-        default_factory=lambda: os.getenv("BORSCH_S3_BUCKET") or "arteus-pub"
+        default_factory=lambda: os.getenv("BORSCH_S3_BUCKET") or "heygen"
     )
     borsch_s3_prefix: str = field(
         default_factory=lambda: (os.getenv("BORSCH_S3_PREFIX") or "videos").strip().strip("/")

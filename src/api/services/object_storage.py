@@ -90,10 +90,20 @@ class ObjectStorage:
         logger.info("S3 upload %s -> s3://%s/%s", local_path, self.bucket, key)
         self.client.upload_file(str(local_path), self.bucket, key)
 
-    def download_file(self, key: str, local_path: Path) -> None:
+    def download_file(self, key: str, local_path: Path, callback=None) -> None:
         local_path.parent.mkdir(parents=True, exist_ok=True)
         logger.info("S3 download s3://%s/%s -> %s", self.bucket, key, local_path)
-        self.client.download_file(self.bucket, key, str(local_path))
+        kwargs = {}
+        if callback is not None:
+            from boto3.s3.transfer import TransferConfig
+            kwargs["Callback"] = callback
+            kwargs["Config"] = TransferConfig(
+                multipart_threshold=64 * 1024 * 1024,
+                multipart_chunksize=32 * 1024 * 1024,
+                max_concurrency=4,
+                use_threads=True,
+            )
+        self.client.download_file(self.bucket, key, str(local_path), **kwargs)
 
     def head_object(self, key: str) -> dict[str, Any]:
         return self.client.head_object(Bucket=self.bucket, Key=key)
