@@ -39,6 +39,7 @@ def create_celery_app() -> Celery:
             "src.api.workers.tasks.transcribe_project": {"queue": "heavy"},
             "src.api.workers.tasks.retranslate_project": {"queue": "heavy"},
             "src.api.workers.tasks.dub_project": {"queue": "heavy"},
+            "src.api.workers.tasks.generate_narrative_clips": {"queue": "heavy"},
             "src.api.workers.tasks.generate_preview": {"queue": "light"},
             "src.api.workers.tasks.rephrase_segment": {"queue": "light"},
         },

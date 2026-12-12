@@ -1904,7 +1904,7 @@ def dub_project(self, project_id: str, job_id: str) -> Dict[str, Any]:
                     f"in {len(laughter_output_ranges)} range(s); translation segments unchanged",
                 )
 
-            output_video_path, _ = dubber.video_processor.combine_audio_with_video(
+            output_video_path, timing_adjustments = dubber.video_processor.combine_audio_with_video(
                 video_path=str(source_file),
                 translated_audio_path=translated_audio_path,
                 background_audio_path=background_audio_path,
@@ -1934,15 +1934,61 @@ def dub_project(self, project_id: str, job_id: str) -> Dict[str, Any]:
                 video_speed_segments=video_speed_segments,
             )
             
-            # Save subtitles to results directory
+            # Save subtitles to results directory (timing-adjusted to match rendered video)
             source_lang = config_data.get("sourceLang", "auto")
             target_lang = config_data.get("targetLang", "ru")
             
             source_srt_path = str(pm.get_result_subtitles_path(source_lang, "srt"))
             target_srt_path = str(pm.get_result_subtitles_path(target_lang, "srt"))
             
-            dubber.subtitle_manager.save_subtitles(segments_data, "original", source_srt_path)
-            dubber.subtitle_manager.save_subtitles(segments_data, "translation", target_srt_path)
+            subtitle_segments = (
+                dubber.adjust_subtitle_timestamps(segments_data, timing_adjustments)
+                if timing_adjustments
+                else segments_data
+            )
+            dubber.subtitle_manager.save_subtitles(subtitle_segments, "original", source_srt_path)
+            dubber.subtitle_manager.save_subtitles(subtitle_segments, "translation", target_srt_path)
+
+            # Save an explicitly result-timed SRT and a timing_map.json so downstream
+            # tools (e.g. AI narrative clips) can reuse exact final-video timestamps
+            # without re-running ASR on the dubbed audio track.
+            try:
+                result_timed_srt_path = str(pm.get_result_timed_subtitles_path(target_lang, "srt"))
+                dubber.subtitle_manager.save_subtitles(
+                    subtitle_segments, "translation", result_timed_srt_path
+                )
+                timing_map_payload = {
+                    "version": 1,
+                    "source_language": source_lang,
+                    "target_language": target_lang,
+                    "timing_adjustments": timing_adjustments or [],
+                    "segments": [
+                        {
+                            "sequence": idx,
+                            "speaker": seg.get("speaker") or "SPEAKER",
+                            "start": round(float(seg.get("start", 0.0)), 4),
+                            "end": round(float(seg.get("end", 0.0)), 4),
+                            "original_start": round(
+                                float(segments_data[idx].get("start", seg.get("start", 0.0))), 4
+                            )
+                            if idx < len(segments_data)
+                            else None,
+                            "original_end": round(
+                                float(segments_data[idx].get("end", seg.get("end", 0.0))), 4
+                            )
+                            if idx < len(segments_data)
+                            else None,
+                            "text": str(seg.get("translation") or seg.get("text") or ""),
+                        }
+                        for idx, seg in enumerate(subtitle_segments)
+                    ],
+                }
+                pm.get_timing_map_path().write_text(
+                    json.dumps(timing_map_payload, ensure_ascii=False, indent=2),
+                    encoding="utf-8",
+                )
+            except Exception as tm_exc:
+                logger.warning("Failed to persist timing_map.json / result.srt for %s: %s", project_id, tm_exc)
             
             update_job_progress(job_id, 100, "complete", "Dubbing complete")
             
@@ -2450,3 +2496,11 @@ def _segment_to_dubbing_format(segment: Segment) -> dict:
         "tts_prompt": segment.tts_prompt,
         "is_muted": segment.is_muted,
     }
+
+
+@celery_app.task(bind=True, name="src.api.workers.tasks.generate_narrative_clips")
+def generate_narrative_clips(self, job_id: str) -> Dict[str, Any]:
+    """Celery task for the AI narrative clips + hook trailer generation skill."""
+    from ..services.narrative_clips.service import NarrativeClipsService
+
+    return NarrativeClipsService.run_job(job_id)

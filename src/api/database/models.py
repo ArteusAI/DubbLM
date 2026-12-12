@@ -78,6 +78,11 @@ def generate_job_id(job_type: str) -> str:
     return f"job_{job_type}_{uuid.uuid4().hex[:8]}"
 
 
+def generate_narrative_clip_job_id() -> str:
+    """Generate a prefixed UUID for narrative clip generation jobs."""
+    return f"nclip_{uuid.uuid4().hex[:12]}"
+
+
 class Project(Base):
     """Project model representing a dubbing project."""
     
@@ -115,6 +120,11 @@ class Project(Base):
     # Relationships
     segments = relationship("Segment", back_populates="project", cascade="all, delete-orphan")
     jobs = relationship("Job", back_populates="project", cascade="all, delete-orphan")
+    narrative_clip_jobs = relationship(
+        "NarrativeClipJob",
+        back_populates="project",
+        cascade="all, delete-orphan",
+    )
     
     def to_dict(self) -> dict:
         """Convert model to dictionary."""
@@ -255,3 +265,60 @@ class Job(Base):
             "completedAt": self.completed_at.isoformat() if self.completed_at else None,
         }
 
+
+class NarrativeClipJob(Base):
+    """Persisted job for AI narrative clips + hook generation."""
+
+    __tablename__ = "narrative_clip_jobs"
+
+    id = Column(String(40), primary_key=True, default=generate_narrative_clip_job_id)
+    project_id = Column(
+        String(32),
+        ForeignKey("projects.id", ondelete="CASCADE"),
+        nullable=False,
+        index=True,
+    )
+
+    # Lifecycle: queued | running | completed | failed | cancelled
+    status = Column(String(24), default="queued", nullable=False)
+    # Phase: preparing | aligning | planning | rendering_clips | rendering_hook | packaging | done | failed | cancelled
+    phase = Column(String(32), default="preparing", nullable=False)
+    progress = Column(Float, default=0.0, nullable=False)
+    message = Column(String(255), nullable=True)
+
+    # Requested generation options and completed manifest
+    options = Column(JSON, default=dict)
+    result = Column(JSON, nullable=True)
+    error = Column(Text, nullable=True)
+
+    celery_task_id = Column(String(64), nullable=True)
+
+    created_at = Column(DateTime, default=lambda: datetime.now(timezone.utc), nullable=False)
+    updated_at = Column(
+        DateTime,
+        default=lambda: datetime.now(timezone.utc),
+        onupdate=lambda: datetime.now(timezone.utc),
+        nullable=False,
+    )
+    started_at = Column(DateTime, nullable=True)
+    completed_at = Column(DateTime, nullable=True)
+
+    project = relationship("Project", back_populates="narrative_clip_jobs")
+
+    def to_dict(self) -> dict:
+        """Convert model to API response dict."""
+        return {
+            "jobId": self.id,
+            "projectId": self.project_id,
+            "status": self.status,
+            "phase": self.phase,
+            "progress": round(float(self.progress or 0.0), 1),
+            "message": self.message,
+            "options": self.options or {},
+            "result": self.result,
+            "error": self.error,
+            "createdAt": self.created_at.isoformat() if self.created_at else None,
+            "updatedAt": self.updated_at.isoformat() if self.updated_at else None,
+            "startedAt": self.started_at.isoformat() if self.started_at else None,
+            "completedAt": self.completed_at.isoformat() if self.completed_at else None,
+        }

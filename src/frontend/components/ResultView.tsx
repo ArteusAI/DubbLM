@@ -1,8 +1,10 @@
 import React, { useState, useEffect, useRef, useCallback } from 'react';
-import { Download, FileText, ArrowLeft, CheckCircle, Clock, DollarSign, ChevronDown, X, Maximize2, Minimize2, Scissors, Loader2, ExternalLink, AlertCircle, XCircle, Share2, Link2, Check, UploadCloud, KeyRound } from 'lucide-react';
+import { Download, FileText, ArrowLeft, CheckCircle, Clock, DollarSign, ChevronDown, X, Maximize2, Minimize2, Scissors, Loader2, ExternalLink, AlertCircle, XCircle, Share2, Link2, Check, UploadCloud, KeyRound, Sparkles } from 'lucide-react';
 import ReactMarkdown from 'react-markdown';
 import remarkGfm from 'remark-gfm';
-import api, { ProjectStatsResponse, ClipQuality, ClipJobStatusResponse, BorschPublishState, BorschPublishJob } from '../api';
+import api, { ProjectStatsResponse, ClipQuality, ClipJobStatusResponse, BorschPublishState, BorschPublishJob, NarrativeClipJobResponse } from '../api';
+import { DEFAULT_NARRATIVE_CLIPS_MODEL } from '../constants';
+import { NarrativeClipsModal } from './NarrativeClipsModal';
 
 interface ResultViewProps {
   projectId: string;
@@ -501,6 +503,11 @@ export const ResultView: React.FC<ResultViewProps> = ({ projectId, onReset }) =>
   const [borschTokenOpen, setBorschTokenOpen] = useState(false);
   const [borschTokenInput, setBorschTokenInput] = useState('');
   const [borschTokenError, setBorschTokenError] = useState<string | null>(null);
+  const [narrativeModalOpen, setNarrativeModalOpen] = useState(false);
+  const [narrativeJob, setNarrativeJob] = useState<NarrativeClipJobResponse | null>(null);
+  const [narrativeDefaultModel, setNarrativeDefaultModel] = useState(DEFAULT_NARRATIVE_CLIPS_MODEL);
+  const [narrativeDefaultBrandUrl, setNarrativeDefaultBrandUrl] = useState('ai-borsch.ru');
+  const [narrativeDefaultBrandName, setNarrativeDefaultBrandName] = useState('ИИ Борщ');
   const borschJobPollRef = useRef<number | null>(null);
   const clipPollRef = useRef<number | null>(null);
   const isClipRendering = clipJobId !== null && clipStatus?.status !== 'failed';
@@ -523,6 +530,44 @@ export const ResultView: React.FC<ResultViewProps> = ({ projectId, onReset }) =>
     setShareError(null);
     setShareCopied(false);
   }, [projectId]);
+
+  useEffect(() => {
+    let cancelled = false;
+    api.getLatestNarrativeClipsJob(projectId)
+      .then((res) => {
+        if (cancelled) return;
+        setNarrativeJob(res.job);
+        if (res.defaultModel) setNarrativeDefaultModel(res.defaultModel);
+        if (res.defaultBrandUrl) setNarrativeDefaultBrandUrl(res.defaultBrandUrl);
+        if (res.defaultBrandName) setNarrativeDefaultBrandName(res.defaultBrandName);
+      })
+      .catch(() => {
+        if (!cancelled) setNarrativeJob(null);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [projectId]);
+
+  useEffect(() => {
+    if (!narrativeJob || (narrativeJob.status !== 'queued' && narrativeJob.status !== 'running')) {
+      return;
+    }
+    let cancelled = false;
+    const jobId = narrativeJob.jobId;
+    const id = window.setInterval(async () => {
+      try {
+        const updated = await api.getNarrativeClipsJob(projectId, jobId);
+        if (!cancelled) setNarrativeJob(updated);
+      } catch {
+        // retry on next tick
+      }
+    }, 2000);
+    return () => {
+      cancelled = true;
+      window.clearInterval(id);
+    };
+  }, [projectId, narrativeJob?.jobId, narrativeJob?.status]);
 
   useEffect(() => {
     let cancelled = false;
@@ -1185,6 +1230,31 @@ export const ResultView: React.FC<ResultViewProps> = ({ projectId, onReset }) =>
           )}
           {shareCopied ? 'Link copied' : 'Share link'}
         </button>
+        <button
+          type="button"
+          onClick={() => setNarrativeModalOpen(true)}
+          className="flex items-center justify-center gap-2 px-4 py-3 bg-zinc-800 hover:bg-zinc-700 text-white rounded-xl font-medium transition-all border border-brand-500/30 hover:border-brand-400/60"
+          title="Найти нарративные срезки и собрать хук-ролик с помощью ИИ"
+        >
+          {narrativeJob && (narrativeJob.status === 'queued' || narrativeJob.status === 'running') ? (
+            <>
+              <Loader2 className="w-4 h-4 animate-spin text-brand-400" />
+              <span>AI-клипы · {Math.round(narrativeJob.progress || 0)}%</span>
+            </>
+          ) : narrativeJob?.status === 'completed' && narrativeJob.result ? (
+            <>
+              <Sparkles className="w-4 h-4 text-emerald-400" />
+              <span>
+                AI-клипы · {narrativeJob.result.clips.length + (narrativeJob.result.hook ? 1 : 0)}
+              </span>
+            </>
+          ) : (
+            <>
+              <Sparkles className="w-4 h-4 text-brand-400" />
+              <span>AI-клипы</span>
+            </>
+          )}
+        </button>
       </div>
 
       {(shareUrl || shareError) && (
@@ -1487,6 +1557,19 @@ export const ResultView: React.FC<ResultViewProps> = ({ projectId, onReset }) =>
           )}
         </div>
       </div>
+
+      <NarrativeClipsModal
+        projectId={projectId}
+        isOpen={narrativeModalOpen}
+        onClose={() => setNarrativeModalOpen(false)}
+        job={narrativeJob}
+        defaultModel={narrativeDefaultModel}
+        defaultBrandUrl={borschState?.url || narrativeDefaultBrandUrl}
+        defaultBrandName={narrativeDefaultBrandName}
+        sourceWidth={stats?.resultWidth}
+        sourceHeight={stats?.resultHeight}
+        onJobUpdated={setNarrativeJob}
+      />
 
       {borschTokenOpen && (
         <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 p-4">

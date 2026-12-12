@@ -75,6 +75,25 @@ class ProjectManager:
     def results_dir(self) -> Path:
         """Directory for final results (dubbed video, subtitles)."""
         return self.base_dir / "results"
+
+    @property
+    def borsch_dir(self) -> Path:
+        """Directory for derived ИИ Борщ playback copies.
+
+        Kept outside ``artifacts/``, ``cache/`` and ``results/`` because the
+        worker cleans those after archiving the project.  The copy is a cache
+        and can always be regenerated from the result video.
+        """
+        return self.base_dir / "borsch"
+
+    @property
+    def clips_dir(self) -> Path:
+        """Directory for AI-generated narrative clips and hook videos.
+
+        Kept outside ``artifacts/``, ``cache/`` and ``results/`` so post-archive
+        local cleanup does not delete generated social clips.
+        """
+        return self.base_dir / "clips"
     
     @property
     def audio_dir(self) -> Path:
@@ -99,6 +118,8 @@ class ProjectManager:
             self.artifacts_dir,
             self.cache_dir,
             self.results_dir,
+            self.borsch_dir,
+            self.clips_dir,
             self.audio_dir,
             self.speakers_audio_dir,
             self.debug_dir,
@@ -137,6 +158,19 @@ class ProjectManager:
         if source:
             return self.results_dir / f"{source.stem}_{target_lang}.{sub_type}"
         return self.results_dir / f"output_{target_lang}.{sub_type}"
+
+    def get_result_timed_subtitles_path(self, target_lang: str, sub_type: str = "srt") -> Path:
+        """Get path for explicitly result-timeline-aligned subtitles."""
+        self.ensure_directories()
+        source = self.get_source_video_path()
+        if source:
+            return self.results_dir / f"{source.stem}_{target_lang}.result.{sub_type}"
+        return self.results_dir / f"output_{target_lang}.result.{sub_type}"
+
+    def get_timing_map_path(self) -> Path:
+        """Get path for persisted result-video timing map JSON."""
+        self.ensure_directories()
+        return self.artifacts_dir / "timing_map.json"
     
     def get_segment_audio_path(self, segment_id: str) -> Path:
         """Get path for a segment's cached audio."""

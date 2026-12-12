@@ -236,8 +236,10 @@ class ObjectStorage:
                 if not storage.get("sourceKey"):
                     storage["sourceKey"] = key
                     storage["sourceFilename"] = name
-            elif rel.startswith("report/") or name in {"report.md", "report.json"}:
-                if name.endswith(".md"):
+            elif rel.startswith("report/") or name in {"report.md", "report.json", "timing_map.json"}:
+                if name == "timing_map.json":
+                    storage["timingMapKey"] = key
+                elif name.endswith(".md"):
                     storage["reportKey"] = key
                 elif name.endswith(".json"):
                     storage["reportJsonKey"] = key
@@ -389,6 +391,11 @@ class ObjectStorage:
             key = self.object_key(project_id, "report", "report.json")
             self.upload_file(report_json, key)
             storage["reportJsonKey"] = key
+        timing_map = pm.artifacts_dir / "timing_map.json"
+        if timing_map.exists():
+            key = self.object_key(project_id, "report", "timing_map.json")
+            self.upload_file(timing_map, key)
+            storage["timingMapKey"] = key
 
         if not storage.get("sourceKey") and not storage.get("resultVideoKey"):
             raise RuntimeError("Nothing to archive to S3 (no source or result video)")
@@ -599,6 +606,59 @@ class ObjectStorage:
                     if target.exists():
                         return target
         return None
+
+    def ensure_local_result_timed_subtitle(
+        self,
+        project_id: str,
+        project: Project | None,
+        language: str,
+        sub_type: str = "srt",
+    ) -> Optional[Path]:
+        """Ensure explicitly result-timed ``*.result.<sub_type>`` subtitle exists locally."""
+        pm = ProjectManager(project_id)
+        local = pm.get_result_timed_subtitles_path(language, sub_type)
+        if local.exists():
+            return local
+        if pm.results_dir.exists():
+            matches = list(pm.results_dir.glob(f"*_{language}.result.{sub_type}"))
+            if matches:
+                return matches[0]
+
+        storage = _storage_meta(project)
+        suffix = f"_{language}.result.{sub_type}"
+        for key in storage.get("resultSrtKeys") or []:
+            name = Path(key).name
+            if name.endswith(suffix):
+                target = pm.results_dir / name
+                pm.results_dir.mkdir(parents=True, exist_ok=True)
+                if self.is_enabled():
+                    self.download_file(key, target)
+                    if target.exists():
+                        return target
+        return None
+
+    def ensure_local_timing_map(
+        self,
+        project_id: str,
+        project: Project | None = None,
+    ) -> Optional[Path]:
+        """Ensure ``artifacts/timing_map.json`` exists locally; restore from S3 if archived."""
+        pm = ProjectManager(project_id)
+        path = pm.artifacts_dir / "timing_map.json"
+        if path.exists():
+            return path
+
+        storage = _storage_meta(project)
+        key = storage.get("timingMapKey")
+        if not key and self.is_enabled():
+            discovered = self.discover_storage_meta(project_id)
+            key = (discovered or {}).get("timingMapKey")
+        if not key or not self.is_enabled():
+            return None
+
+        path.parent.mkdir(parents=True, exist_ok=True)
+        self.download_file(key, path)
+        return path if path.exists() else None
 
     def ensure_local_report(
         self,

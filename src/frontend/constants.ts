@@ -341,3 +341,6 @@ export const PRESETS: PresetConfig[] = [
     videoMinterpolateThreshold: 1.0,
   },
 ];
+
+// Default LLM model for AI narrative clips & hook trailer generation.
+export const DEFAULT_NARRATIVE_CLIPS_MODEL = '~google/gemini-flash-latest';

@@ -7,7 +7,7 @@ from fastapi.middleware.cors import CORSMiddleware
 
 from .config import get_settings
 from .database.session import init_db
-from .routes import projects, upload, process, segments, resources, download, status, frames, translate, publish
+from .routes import projects, upload, process, segments, resources, download, status, frames, translate, publish, clips
 from .routes import settings as settings_routes
 from .routes import setup as setup_routes
 
@@ -58,6 +58,7 @@ def create_app() -> FastAPI:
     app.include_router(setup_routes.router, prefix=app_settings.api_prefix)
     app.include_router(frames.router, prefix=app_settings.api_prefix)
     app.include_router(publish.router, prefix=app_settings.api_prefix)
+    app.include_router(clips.router, prefix=app_settings.api_prefix)
     
     @app.get("/health")
     async def health_check():

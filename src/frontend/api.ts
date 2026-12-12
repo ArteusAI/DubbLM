@@ -553,6 +553,57 @@ class ApiClient {
     );
   }
 
+  // --- AI Narrative Clips & Hook ---
+
+  async generateNarrativeClips(
+    projectId: string,
+    payload: GenerateNarrativeClipsRequest,
+  ): Promise<NarrativeClipJobResponse> {
+    return this.request<NarrativeClipJobResponse>(
+      `/projects/${projectId}/clips/generate`,
+      {
+        method: 'POST',
+        body: JSON.stringify(payload),
+      },
+    );
+  }
+
+  async getLatestNarrativeClipsJob(
+    projectId: string,
+  ): Promise<LatestNarrativeClipsJobResponse> {
+    return this.request<LatestNarrativeClipsJobResponse>(
+      `/projects/${projectId}/clips/jobs/latest`,
+    );
+  }
+
+  async getNarrativeClipsJob(
+    projectId: string,
+    jobId: string,
+  ): Promise<NarrativeClipJobResponse> {
+    return this.request<NarrativeClipJobResponse>(
+      `/projects/${projectId}/clips/jobs/${jobId}`,
+    );
+  }
+
+  async cancelNarrativeClipsJob(
+    projectId: string,
+    jobId: string,
+  ): Promise<void> {
+    await this.request(`/projects/${projectId}/clips/jobs/${jobId}`, {
+      method: 'DELETE',
+    });
+  }
+
+  getNarrativeClipFileUrl(
+    projectId: string,
+    jobId: string,
+    filename: string,
+    download = false,
+  ): string {
+    const qs = download ? '?download=1' : '';
+    return `${this.baseUrl}/projects/${projectId}/clips/jobs/${jobId}/files/${encodeURIComponent(filename)}${qs}`;
+  }
+
   // --- SSE Status Stream ---
 
   subscribeToStatus(
@@ -1080,6 +1131,106 @@ export interface StatusEventHandlers {
   onComplete?: (status: string, error?: string) => void;
   onTimeout?: () => void;
   onError?: (error: Error) => void;
+}
+
+export type NarrativeClipFormat = 'original' | 'horizontal' | 'vertical';
+
+export interface GenerateNarrativeClipsRequest {
+  clipCount: number;
+  includeHook: boolean;
+  format: NarrativeClipFormat;
+  model: string;
+  focus?: string;
+  branding: boolean;
+  brandName?: string;
+  brandUrl?: string;
+}
+
+export interface NarrativeClipItem {
+  id: string;
+  index: number;
+  title: string;
+  slug: string;
+  filename: string;
+  srtFilename: string;
+  thumbnailFilename?: string | null;
+  duration: number;
+  size: number;
+  width: number;
+  height: number;
+  isVertical: boolean;
+  timecodes: [number, number][];
+  timecodeLabel: string;
+  hook: string;
+  summary: string;
+  postCaption: string;
+  speakerName?: string;
+  speakerRole?: string;
+}
+
+export interface NarrativeHookBeatSummary {
+  chapterTag: string;
+  timecodeLabel: string;
+  text: string;
+}
+
+export interface NarrativeHookItem {
+  title: string;
+  filename: string;
+  srtFilename: string;
+  thumbnailFilename?: string | null;
+  duration: number;
+  size: number;
+  width: number;
+  height: number;
+  isVertical: boolean;
+  postCaption: string;
+  beats: NarrativeHookBeatSummary[];
+}
+
+export interface NarrativeClipsResultManifest {
+  format: NarrativeClipFormat;
+  resolvedWidth: number;
+  resolvedHeight: number;
+  isVertical: boolean;
+  model: string;
+  brandUrl: string;
+  speakerName?: string;
+  speakerRole?: string;
+  clips: NarrativeClipItem[];
+  hook?: NarrativeHookItem | null;
+  readmeFilename?: string;
+  zipFilename?: string;
+  zipSize?: number;
+  usage?: {
+    model?: string;
+    prompt_tokens?: number;
+    completion_tokens?: number;
+    attempts?: number;
+  };
+}
+
+export interface NarrativeClipJobResponse {
+  jobId: string;
+  projectId: string;
+  status: 'queued' | 'running' | 'completed' | 'failed' | 'cancelled';
+  phase: string;
+  progress: number;
+  message?: string | null;
+  options: Record<string, unknown>;
+  result?: NarrativeClipsResultManifest | null;
+  error?: string | null;
+  createdAt?: string | null;
+  updatedAt?: string | null;
+  startedAt?: string | null;
+  completedAt?: string | null;
+}
+
+export interface LatestNarrativeClipsJobResponse {
+  job: NarrativeClipJobResponse | null;
+  defaultModel: string;
+  defaultBrandUrl: string;
+  defaultBrandName: string;
 }
 
 // Singleton instance
